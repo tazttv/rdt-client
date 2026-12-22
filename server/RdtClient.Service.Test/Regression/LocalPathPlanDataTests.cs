@@ -2,6 +2,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.Logging.Abstractions;
 using RdtClient.Data.Data;
 using RdtClient.Data.Enums;
 using RdtClient.Data.Models.Internal;
@@ -99,6 +100,45 @@ public class LocalPathPlanDataTests : IAsyncLifetime
         Assert.Equal("Existing.Episode.mkv", download.FileName);
         Assert.Equal(completed, download.Completed);
         Assert.Equal(1, download.RetryCount);
+    }
+
+    [Fact]
+    public async Task Upgrade_Rc1Settings_PreservesPathsOptionsAndCredentials()
+    {
+        var expected = new Dictionary<String, String?>
+        {
+            ["DownloadClient:DownloadPath"] = @"M:\D",
+            ["DownloadClient:MappedPath"] = @"M:\D",
+            ["DownloadClient:Aria2cDownloadPath"] = null,
+            ["DownloadClient:CreateSubfolderForSingleFile"] = "False",
+            ["DownloadClient:StripIndexerPrefix"] = "True",
+            ["DownloadClient:Aria2cSecret"] = "fixture-not-a-real-secret",
+            ["Provider:ApiKey"] = "fixture-not-a-real-api-key"
+        };
+
+        await using (var oldContext = CreateContext())
+        {
+            await oldContext.GetService<IMigrator>().MigrateAsync(LocalPathMigration);
+            foreach (var (key, value) in expected)
+            {
+                await oldContext.Database.ExecuteSqlAsync($"INSERT INTO Settings (SettingId, Value) VALUES ({key}, {value});");
+            }
+        }
+
+        await using (var migrateContext = CreateContext())
+        {
+            await migrateContext.Database.MigrateAsync();
+            await new SettingData(migrateContext, NullLogger<SettingData>.Instance).Seed();
+        }
+
+        await using var readContext = CreateContext();
+        var saved = await readContext.Settings.AsNoTracking().ToDictionaryAsync(setting => setting.SettingId, setting => setting.Value);
+        foreach (var (key, value) in expected)
+        {
+            Assert.True(saved.ContainsKey(key), $"Missing setting: {key}");
+            Assert.Equal(value, saved[key]);
+        }
+        Assert.False(readContext.Database.HasPendingModelChanges());
     }
 
     [Theory]
