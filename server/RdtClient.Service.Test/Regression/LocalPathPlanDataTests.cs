@@ -2,6 +2,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.Extensions.Logging.Abstractions;
 using RdtClient.Data.Data;
 using RdtClient.Data.Enums;
 using RdtClient.Data.Models.Internal;
@@ -13,6 +14,8 @@ public class LocalPathPlanDataTests : IAsyncLifetime
 {
     private const String PreviousMigration = "20260528163000_MoveSourcePayloadToPayloadTable";
     private const String LocalPathMigration = "20261128120000_Torrents_Add_LocalPathPlan";
+    private const String PreviousReleaseMigration = "20261212090000_Downloads_Add_ProviderPath";
+    private const String SlotRotationMigration = "20261221120000_Torrents_Add_SlotRotation";
     private readonly SqliteConnection _connection = new("Data Source=:memory:;Foreign Keys=True");
 
     public Task InitializeAsync() => _connection.OpenAsync();
@@ -68,8 +71,11 @@ public class LocalPathPlanDataTests : IAsyncLifetime
             await migrator.MigrateAsync(LocalPathMigration);
             Assert.Contains(LocalPathMigration, await migrationContext.Database.GetAppliedMigrationsAsync());
 
-            // The current model may include later additive download metadata columns.
+            // Exercise the precise v2.0.147 -> v2.0.149 upgrade with existing rows.
+            await migrator.MigrateAsync(PreviousReleaseMigration);
+            Assert.Equal(new[] { SlotRotationMigration }, await migrationContext.Database.GetPendingMigrationsAsync());
             await migrator.MigrateAsync();
+            Assert.Empty(await migrationContext.Database.GetPendingMigrationsAsync());
         }
 
         await using var readContext = CreateContext();
@@ -91,6 +97,10 @@ public class LocalPathPlanDataTests : IAsyncLifetime
         Assert.Equal(3, torrent.DownloadRetryAttempts);
         Assert.Equal(4, torrent.TorrentRetryAttempts);
         Assert.Equal("original error", torrent.Error);
+        Assert.Null(torrent.FastSeenAt);
+        Assert.Null(torrent.LastProgressAt);
+        Assert.Equal(0, torrent.Rotations);
+        Assert.Equal(0L, torrent.SlotSeconds);
         Assert.Equal(payload, torrent.Payload?.Content);
 
         var download = Assert.Single(torrent.Downloads);
@@ -99,6 +109,51 @@ public class LocalPathPlanDataTests : IAsyncLifetime
         Assert.Equal("Existing.Episode.mkv", download.FileName);
         Assert.Equal(completed, download.Completed);
         Assert.Equal(1, download.RetryCount);
+    }
+
+    [Fact]
+    public async Task Upgrade_Rc1Settings_PreservesPathsOptionsAndCredentials()
+    {
+        var expected = new Dictionary<String, String?>
+        {
+            ["DownloadClient:DownloadPath"] = @"M:\D",
+            ["DownloadClient:MappedPath"] = @"M:\D",
+            ["DownloadClient:Aria2cDownloadPath"] = null,
+            ["DownloadClient:CreateSubfolderForSingleFile"] = "False",
+            ["DownloadClient:StripIndexerPrefix"] = "True",
+            ["DownloadClient:Aria2cSecret"] = "fixture-not-a-real-secret",
+            ["Provider:ApiKey"] = "fixture-not-a-real-api-key"
+        };
+
+        await using (var oldContext = CreateContext())
+        {
+            await oldContext.GetService<IMigrator>().MigrateAsync(LocalPathMigration);
+            foreach (var (key, value) in expected)
+            {
+                await oldContext.Database.ExecuteSqlAsync($"INSERT INTO Settings (SettingId, Value) VALUES ({key}, {value});");
+            }
+        }
+
+        await using (var migrateContext = CreateContext())
+        {
+            await migrateContext.Database.MigrateAsync();
+            await new SettingData(migrateContext, NullLogger<SettingData>.Instance).Seed();
+        }
+
+        await using var readContext = CreateContext();
+        var saved = await readContext.Settings.AsNoTracking().ToDictionaryAsync(setting => setting.SettingId, setting => setting.Value);
+        foreach (var (key, value) in expected)
+        {
+            Assert.True(saved.ContainsKey(key), $"Missing setting: {key}");
+            Assert.Equal(value, saved[key]);
+        }
+        Assert.False(readContext.Database.HasPendingModelChanges());
+        Assert.Empty(await readContext.Database.GetPendingMigrationsAsync());
+        Assert.Equal("False", saved["Provider:TorBoxSlotRotation"], ignoreCase: true);
+        Assert.Equal("10", saved["Provider:TorBoxRotationGraceMinutes"]);
+        Assert.Equal("20", saved["Provider:TorBoxRotationStallMinutes"]);
+        Assert.Equal("1024", saved["Provider:TorBoxRotationExemptSpeed"]);
+        Assert.Equal("80", saved["Provider:TorBoxRotationExemptProgress"]);
     }
 
     [Theory]

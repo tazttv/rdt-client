@@ -1,0 +1,88 @@
+name: Legacy .NET 10 candidate v2.0.149
+
+on:
+  push:
+    branches:
+      - compatibility/net10-v2.0.149
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-package:
+    if: github.repository == 'tazttv/rdt-client'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.405'
+      - name: Restore, build, and test the complete backend
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet --info
+          dotnet restore server
+          if ($LASTEXITCODE -ne 0) { throw 'Restore failed' }
+          dotnet build server -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          dotnet test server -c Release --no-build --logger 'console;verbosity=normal'
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+      - name: Publish self-contained Windows x64 candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Join-Path $env:RUNNER_TEMP 'legacy-candidate'
+          $payload = Join-Path $package 'payload'
+          New-Item -ItemType Directory -Path $payload -Force | Out-Null
+          $version = "2.0.149-legacy-net10+$env:GITHUB_SHA"
+          dotnet publish server/RdtClient.Web/RdtClient.Web.csproj -c Release -r win-x64 --self-contained true -p:RuntimeFrameworkVersion=10.0.16 -p:Version=2.0.149 -p:AssemblyVersion=2.0.149 "-p:InformationalVersion=$version" -p:IncludeSourceRevisionInInformationalVersion=false -o $payload
+          if ($LASTEXITCODE -ne 0) { throw 'Publish failed' }
+          $releaseZip = Join-Path $env:RUNNER_TEMP 'official-v2.0.149.zip'
+          Invoke-WebRequest -Uri 'https://github.com/rogerfar/rdt-client/releases/download/v2.0.149/RealDebridClient.zip' -OutFile $releaseZip
+          $expected = '43edafe569a6929d1a017a2133b5d8c73b76a5a32af6465e5170c901912752b4'
+          if ((Get-FileHash -LiteralPath $releaseZip -Algorithm SHA256).Hash -ne $expected) { throw 'Official frontend archive hash mismatch' }
+          $official = Join-Path $env:RUNNER_TEMP 'official-frontend'
+          Expand-Archive -LiteralPath $releaseZip -DestinationPath $official
+          if (-not (Test-Path -LiteralPath (Join-Path $official 'wwwroot/index.html'))) { throw 'Official frontend missing' }
+          $web = Join-Path $payload 'wwwroot'
+          if (Test-Path -LiteralPath $web) { Remove-Item -LiteralPath $web -Recurse -Force }
+          Copy-Item -LiteralPath (Join-Path $official 'wwwroot') -Destination $web -Recurse
+          foreach ($script in @('Update.ps1','service-install.bat','service-remove.bat')) {
+            $file = Join-Path $payload $script
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+          }
+          $runtime = Get-Content -LiteralPath (Join-Path $payload 'RdtClient.Web.runtimeconfig.json') -Raw | ConvertFrom-Json
+          if ($runtime.runtimeOptions.tfm -ne 'net10.0') { throw 'Incorrect target runtime' }
+          $included = @($runtime.runtimeOptions.includedFrameworks)
+          if (-not ($included | Where-Object { $_.name -eq 'Microsoft.NETCore.App' -and $_.version -eq '10.0.16' })) { throw 'Incorrect self-contained runtime' }
+          if (-not ($included | Where-Object { $_.name -eq 'Microsoft.AspNetCore.App' -and $_.version -eq '10.0.16' })) { throw 'Incorrect self-contained ASP.NET runtime' }
+          $exe = Get-Item -LiteralPath (Join-Path $payload 'RdtClient.Web.exe')
+          if ($exe.VersionInfo.ProductVersion -ne $version) { throw "Product version mismatch: $($exe.VersionInfo.ProductVersion)" }
+          $manifest = @(Get-ChildItem -LiteralPath $payload -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $relative = [IO.Path]::GetRelativePath($payload, $_.FullName).Replace('\','/')
+            "$hash  $relative"
+          })
+          $manifest | Set-Content -LiteralPath (Join-Path $package 'SHA256SUMS.txt') -Encoding utf8
+          [ordered]@{
+            status = 'candidate-only; native legacy CPU and production migration not validated'
+            upstream = 'ab6b7b3f2d21537f3c77eee04bafb6ddd6c1d12f'
+            commit = $env:GITHUB_SHA
+            runtime = '10.0.16'
+            sdk = '10.0.405'
+            frontendArchiveSha256 = $expected
+            payloadFiles = $manifest.Count
+            windowsTests = 'passed'
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $package 'PROVENANCE.json') -Encoding utf8
+      - name: Upload candidate artifact (not a release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rdtclient-2.0.149-legacy-net10-candidate
+          path: ${{ runner.temp }}/legacy-candidate/
+          if-no-files-found: error
+          retention-days: 14
